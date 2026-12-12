@@ -1,0 +1,1156 @@
+/* Krypto: Bitcoin bottom and top indicators (descriptive only).
+   Page data from Python: MTF.data.page_data.crypto (see src/mtf/site/pages/crypto.py).
+   Every threshold comes from that block (config/params.yaml, site.crypto); none is set here. */
+(function () {
+  "use strict";
+  var M = window.MTF, h = M.h;
+
+  /* ---------- small helpers ---------- */
+
+  function usd(value, dec) { return value === null || value === undefined ? "–" : M.num(value, dec === undefined ? 0 : dec) + " USD"; }
+  function col(block, key) { return block[key] || null; }
+  /* One colour per cycle on every chart of this page; the running cycle is always oxblood. */
+  function cycleColor(label) {
+    var fixed = { "2012": "--series-5", "2016": "--series-3", "2020": "--series-4", now: "--series-2" };
+    return M.css(fixed[label] || "--series-6");
+  }
+  function lastDate(block, key) {
+    var pts = line(block, key);
+    return pts.length ? pts[pts.length - 1][0] : null;
+  }
+  function line(block, key, scale) {
+    var values = col(block, key);
+    return values ? M.points(block.dates, values, scale) : [];
+  }
+  function pctCount(days) { return M.num(days, 0) + " days"; }
+
+  /* Zone state of one reading: "bottom", "top" or "between"; null without a value. */
+  function zone(value, bottomMax, topMin, inclusive) {
+    if (value === null || value === undefined) { return null; }
+    if (inclusive ? value <= bottomMax : value < bottomMax) { return "bottom"; }
+    if (inclusive ? value >= topMin : value > topMin) { return "top"; }
+    return "between";
+  }
+  var ZONE_TEXT = { bottom: "cheap: bottom zone", top: "expensive: top zone", between: "normal range" };
+  var ZONE_CLASS = { bottom: "pos", top: "neg", between: "na" };
+  function zoneTile(item, state) {
+    item.status = state ? ZONE_CLASS[state] : "na";
+    item.statusText = state ? ZONE_TEXT[state] : "no data";
+    return item;
+  }
+  function zones(bottomMax, topMin, bottomLabel, topLabel) {
+    return [
+      { from: null, to: bottomMax, color: M.css("--good"), label: bottomLabel },
+      { from: topMin, to: null, color: M.css("--crit"), label: topLabel }
+    ];
+  }
+  function banner(text) { return h("p", { class: "banner", text: text }); }
+  /* Put extra nodes right under a card's heading (timeChartCard returns a plain section). */
+  function addUnderHead(card, nodes) {
+    var anchor = card.children[1] || null;
+    nodes.forEach(function (node) { if (node) { card.insertBefore(node, anchor); } });
+    return card;
+  }
+  /* Compact labels for USD axes on a log scale ("100 tys.", "1 mln"): the core's
+     fixed 56 px label column cuts "1 000 000". timeChartCard redraws its chart on
+     every range or scale change, so the label format is re-applied after each one. */
+  function compactLabel(value) {
+    var v = Math.abs(value);
+    if (v >= 1e6) { return M.num(value / 1e6, 0) + "M"; }
+    if (v >= 1e3) { return M.num(value / 1e3, 0) + "k"; }
+    return v < 1 ? Number(value).toLocaleString("en-US", { maximumSignificantDigits: 1 }) : M.num(value, 0);
+  }
+  function compactAxis(card) {
+    var node = card.querySelector(".chart");
+    if (!node || !card.afterMount) { return card; }
+    function patch() {
+      var chart = window.echarts.getInstanceByDom(node);
+      if (chart) { chart.setOption({ yAxis: { axisLabel: { formatter: compactLabel } } }); }
+    }
+    var mount = card.afterMount;
+    card.afterMount = function () { mount(); patch(); };
+    card.addEventListener("click", function () { setTimeout(patch, 0); });
+    card.addEventListener("change", function () { setTimeout(patch, 0); });
+    return card;
+  }
+  function staleText(meta, what) {
+    return what + " are stale: last reading " + M.date(meta.last_obs) + ", " +
+      M.num(meta.days_behind, 0) + " days behind the price. The chart ends at the last fresh reading.";
+  }
+
+  /* ---------- cards ---------- */
+
+  function headCard(d) {
+    var L = d.latest, T = d.thresholds, on = d.onchain, fg = d.fear_greed;
+    var tiles = [
+      { name: "BTC price", value: usd(L.price), detail: (d.thesis && d.thesis.price_week_ago ? M.pct(L.price / d.thesis.price_week_ago - 1, 1) + " in a week · " : "") + "close " + M.date(L.date) },
+      { name: "From the high (ATH)", value: M.pct(L.drawdown), detail: "ATH " + usd(L.ath) + ", " + M.date(L.ath_date) },
+      zoneTile({ name: "Price vs its 200-week (4-year) average", value: L.ratio_200w === null ? "–" : M.num(L.ratio_200w, 2) + "×",
+        detail: "average " + usd(L.ma_200w) }, zone(L.ratio_200w, T.ratio_200w_bottom_max, T.ratio_200w_top_min, true)),
+      zoneTile({ name: "Price vs its 200-day average (Mayer)", value: M.num(L.mayer, 2) + "×", detail: "below " + M.num(T.mayer_bottom_max, 1) + "× has been cheap" },
+        zone(L.mayer, T.mayer_bottom_max, T.mayer_top_min, false)),
+      { name: "Pi Cycle Top", value: L.pi_active === null ? "–" : (L.pi_active ? "active" : "inactive"),
+        detail: "avg " + T.pi_short_days + "D / (" + T.pi_multiplier + " × avg " + T.pi_long_days + "D) = " + M.num(L.pi_ratio, 2),
+        status: L.pi_active ? "neg" : "na", statusText: L.pi_active === null ? "no data" : (L.pi_active ? "top signal" : "no signal") }
+    ];
+    [["mvrv_z", "Market value vs what holders paid (MVRV Z)", T.mvrv_z_bottom_max, T.mvrv_z_top_min, 2], ["nupl", "Unrealised profit share (NUPL)", T.nupl_bottom_max, T.nupl_top_min, 2]].forEach(function (spec) {
+      var r = L[spec[0]];
+      var item = { name: spec[1], value: M.num(r.value, spec[4]), detail: r.date ? "reading of " + M.date(r.date) : "no on-chain data" };
+      if (!on.available) { item.status = "na"; item.statusText = "no data"; }
+      else if (on.stale) { item.status = "na"; item.statusText = "stale (" + M.num(on.days_behind, 0) + " days)"; }
+      else { zoneTile(item, zone(r.value, spec[2], spec[3], false)); }
+      tiles.push(item);
+    });
+    if (fg.available) {
+      var f = L.fear_greed;
+      var fgItem = { name: "Fear & Greed", value: M.num(f.value, 0), detail: "reading of " + M.date(f.date) };
+      if (fg.stale) { fgItem.status = "na"; fgItem.statusText = "stale (" + M.num(fg.days_behind, 0) + " days)"; }
+      else { zoneTile(fgItem, zone(f.value, T.fear_greed_bottom_max, T.fear_greed_top_min, false)); }
+      tiles.push(fgItem);
+    }
+    tiles.push(
+      { name: "Since halving", value: L.days_since_halving === null ? "–" : pctCount(L.days_since_halving),
+        detail: L.last_halving ? "halving " + M.date(L.last_halving) + " · " + M.num(L.months_since_halving, 1) + " months" : "" },
+      { name: "Since the cycle high", value: L.days_since_ath === null ? "–" : pctCount(L.days_since_ath),
+        detail: "highest close " + M.date(L.ath_date) }
+    );
+
+    var P = d.price_source;
+    var notes = [
+      h("p", { class: "note", text: "What it tells us: whether Bitcoin is cheap or expensive by measures that marked past bottoms and tops. Green \"cheap\" means the reading is where it was near earlier cycle lows; " +
+        "red \"expensive\" where it was near earlier highs. MVRV Z and NUPL compare today's price with the price at which each coin last moved, so near zero the average holder is at break-even. " +
+        "Fear & Greed is a 0-100 mood index; below " + T.fear_greed_bottom_max + " is extreme fear. The zones show what happened in three or four past cycles, not what will happen, and nothing here changes the system's regime, ranking or setups." }),
+      h("p", { class: "note", text: "Price: daily UTC closes from Coinbase since " + M.date(P.coinbase_from) +
+        (P.history_source ? "; before that " + P.history_source + " from " + M.date(P.first) : "") +
+        ". Indicators use calendar days; a reading of day D is shown from session D+" + d.lag_days + "." })
+    ];
+    if (!on.available) {
+      notes.push(banner("On-chain data (Coin Metrics) is not available in this build: MVRV, NUPL and the realised price are not shown."));
+    } else {
+      notes.push(h("p", { class: "note", text: "On-chain: Coin Metrics (" + (on.source === "api" ? "community API" : on.source === "csv" ? "CSV file in the coinmetrics/data repository" : on.source) +
+        "), last reading " + M.date(on.last_obs) + "." }));
+      if (on.stale) { notes.push(banner(staleText(on, "On-chain data"))); }
+    }
+    if (!fg.available) {
+      notes.push(h("p", { class: "note", text: "The Fear & Greed index (alternative.me) is not available in this build." }));
+    }
+    return h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: "Today's readings, each against its own history" }),
+        h("span", { class: "sub", text: "As of " + M.date(d.as_of) })]),
+      M.statTiles(tiles)
+    ].concat(notes));
+  }
+
+  function priceCard(d) {
+    var S = d.series;
+    var events = d.halvings.map(function (iso) { return { date: iso, label: iso.slice(0, 4) }; });
+    return compactAxis(M.timeChartCard({
+      title: d.latest.ratio_200w !== null && d.latest.ratio_200w < 1 ? "The price is below its 200-week average, where past cycles bottomed" : "BTC price and the 200-week average", sub: "USD, weekly points", log: true, unit: "USD", dec: 0,
+      series: [
+        { name: "BTC price", data: line(S, "price") },
+        { name: "200-week average", data: line(S, "ma_200w") },
+        { name: "Cycle highs and lows (known after the fact)", data: line(S, "cycle_marks"), color: M.css("--muted"), dashed: true, width: 1.2 }
+      ],
+      events: events,
+      note: "What it tells us: how far the price is above its long-run floor. The 200-week average (from weekly closes ending Sunday UTC) has been near past cycle lows. " +
+        "The dashed line joins cycle highs and lows found after the fact; they were not known in real time. Vertical lines: halvings (" +
+        d.halvings.map(M.date).join(", ") + ")."
+    }));
+  }
+
+  /* Price and the 200-week average with Fear & Greed in a second panel below, on one
+     shared time axis (btc-bottom-tracker step 21). Two panels, one y-axis each
+     (chart rules, docs/SITE_STRATEGY.md section 6). Without F&G data: the plain price card. */
+  /* Written notes on the price line: each cycle high and the fall to its low (after the fact). */
+  function cycleNotes(d) {
+    var notes = [];
+    d.cycles.forEach(function (c) {
+      if (c.high_date && c.label !== "2012") { notes.push({ date: c.high_date, value: c.high, text: "peak " + compactLabel(c.high) }); }
+      if (c.complete && c.low_date) { notes.push({ date: c.low_date, value: c.low, below: true, text: "low " + M.pct(c.drawdown, 0) }); }
+    });
+    return notes;
+  }
+  function priceFearCard(d) {
+    var fg = d.fear_greed, S = d.series, T = d.thresholds;
+    var fear = fg.available ? line(S, "fear_greed") : [];
+    if (!fear.length) { return priceCard(d); }
+    var parts = [
+      { name: "BTC price", data: line(S, "price"), color: M.seriesColor(0), width: 1.6 },
+      { name: "200-week average", data: line(S, "ma_200w"), color: M.seriesColor(1), width: 1.6 },
+      { name: "Cycle highs and lows (known after the fact)", data: line(S, "cycle_marks"), color: M.css("--muted"), width: 1.2, dashed: true },
+      { name: "Fear & Greed", data: fear, color: M.seriesColor(3), width: 1.4, lower: true }
+    ].filter(function (p) { return p.data.length; });
+    var st = { range: "max" };
+    var controls = h("div", { class: "controls" });
+    var legend = h("div", { class: "legend" });
+    var node = h("div", { class: "chart tall", style: "height:520px", role: "img", "aria-label": "BTC price, 200-week average and Fear & Greed" });
+    var card = h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: d.latest.ratio_200w !== null && d.latest.ratio_200w < 1 ? "The price is below its 200-week average, where past cycles bottomed" : "BTC price, the 200-week average and Fear & Greed" }),
+        h("span", { class: "sub num", text: "USD on a log scale (top), sentiment 0 to 100 (bottom), weekly points" })]),
+      controls, legend, node,
+      h("p", { class: "note", text: "What it tells us: how far the price is above its long-run floor and whether the crowd is scared or greedy at the same time. " +
+        "The 200-week average (weekly closes ending Sunday UTC) has been near past cycle lows; Fear & Greed below " + T.fear_greed_bottom_max +
+        " (green band) has come with most of the cheap weeks since 2018. The dashed line joins cycle highs and lows found after the fact. " +
+        "Vertical lines: halvings (" + d.halvings.map(M.date).join(", ") + "). Fear & Greed starts in 2018." })
+    ]);
+    if (fg.stale) { addUnderHead(card, [banner(staleText(fg, "Fear & Greed data"))]); }
+    var firstIso = parts.map(function (p) { return p.data[0][0]; }).sort()[0];
+    var lastIso = parts.map(function (p) { return p.data[p.data.length - 1][0]; }).sort().pop();
+    var chart = null;
+    function draw() {
+      controls.replaceChildren(M.segmented(M.RANGES, st.range, function (r) { st.range = r; draw(); }, "Range"));
+      var keys = parts.map(function (p) { return h("span", {}, [h("i", { class: "key-line", style: "background:" + p.color }), p.name]); });
+      keys.push(h("span", {}, [h("i", { class: "key-box", style: "background:" + M.css("--good") }), "F&G below " + T.fear_greed_bottom_max]));
+      keys.push(h("span", {}, [h("i", { class: "key-box", style: "background:" + M.css("--crit") }), "F&G above " + T.fear_greed_top_min]));
+      legend.replaceChildren.apply(legend, keys);
+      if (chart) { M.dropChart(chart); }
+      chart = M.makeChart(node);
+      var opt = M.chartBase();
+      opt.grid = [{ left: 56, right: 64, top: 30, height: "54%" }, { left: 56, right: 64, top: "68%", bottom: 50 }];
+      /* Same extent on both axes, so the zoom window (in percent) lines the panels up. */
+      opt.xAxis = [M.timeAxis({ gridIndex: 0, min: firstIso, max: lastIso, axisLabel: { show: false } }),
+        M.timeAxis({ gridIndex: 1, min: firstIso, max: lastIso })];
+      opt.yAxis = [
+        Object.assign(M.valueAxis({ gridIndex: 0 }), { type: "log", logBase: 10, minorSplitLine: { show: false },
+          axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: compactLabel } }),
+        M.valueAxis({ gridIndex: 1, scale: false, min: 0, max: 100, interval: 25 })
+      ];
+      opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
+      opt.dataZoom = M.zoom([0, 1], true);
+      opt.tooltip.formatter = function (params) {
+        var iso = window.echarts.format.formatTime("yyyy-MM-dd", params[0].value[0]);
+        return M.tooltipRows(M.date(iso), params.filter(function (p) { return p.value[1] !== null && p.value[1] !== undefined; }).map(function (p) {
+          var lower = p.seriesName === "Fear & Greed";
+          return { name: p.seriesName, color: p.color, value: M.num(p.value[1], 0) + (lower ? "" : " USD") };
+        }));
+      };
+      var halvings = d.halvings.map(function (iso) {
+        return { xAxis: iso, lineStyle: { type: "dotted" }, label: { show: true, formatter: "halving " + iso.slice(0, 4), position: "end", color: M.css("--muted"), fontSize: 11 } };
+      });
+      var bands = [
+        [{ yAxis: 0, itemStyle: { color: M.alpha(M.css("--good"), 0.14) } }, { yAxis: T.fear_greed_bottom_max }],
+        [{ yAxis: T.fear_greed_top_min, itemStyle: { color: M.alpha(M.css("--crit"), 0.14) } }, { yAxis: 100 }]
+      ];
+      opt.series = parts.map(function (p, i) {
+        var one = { name: p.name, type: "line", data: p.data, showSymbol: false, connectNulls: !p.lower,
+          xAxisIndex: p.lower ? 1 : 0, yAxisIndex: p.lower ? 1 : 0,
+          lineStyle: { width: p.width, color: p.color, type: p.dashed ? "dashed" : "solid" }, itemStyle: { color: p.color } };
+        if (i === 0) {
+          one.markLine = { silent: true, symbol: "none", lineStyle: { color: M.css("--muted"), width: 1 }, data: halvings };
+          one.markPoint = M.noteMarks(p.data, cycleNotes(d));
+        }
+        if (i < 2) {
+          one.endLabel = M.endTag(p.color, function (v) { return compactLabel(v); });
+          one.labelLayout = { moveOverlap: "shiftY" };
+          one.lineStyle.width = i === 0 ? 2 : 1.8;
+        }
+        if (p.lower) { one.markArea = { silent: true, data: bands }; }
+        return one;
+      });
+      chart.setOption(opt);
+      chart.dispatchAction({ type: "dataZoom", startValue: M.rangeStart(st.range, lastIso, firstIso), endValue: lastIso });
+    }
+    card.afterMount = draw;
+    return card;
+  }
+
+  function piCard(d) {
+    var S = d.series, T = d.thresholds;
+    var crossings = d.pi_crossings.map(function (iso) { return { date: iso }; });
+    return compactAxis(M.timeChartCard({
+      title: d.latest.pi_active ? "Pi Cycle Top has fired: a classic cycle-top signal" : "Pi Cycle Top: no top signal", sub: "USD, log scale", log: true, unit: "USD", dec: 0,
+      series: [
+        { name: "BTC price", data: line(S, "price"), width: 1.2 },
+        { name: "Average " + T.pi_short_days + " days", data: line(S, "pi_short") },
+        { name: T.pi_multiplier + " × average " + T.pi_long_days + " days", data: line(S, "pi_long") }
+      ],
+      events: crossings,
+      note: "What it tells us: whether the classic cycle-top cross has fired. The signal appears when the " + T.pi_short_days + "-day average crosses above twice the " + T.pi_long_days +
+        "-day average. Vertical lines: crossing days computed from data available on that day (" +
+        (d.pi_crossings.length ? d.pi_crossings.map(M.date).join(", ") : "none") + ")."
+    }));
+  }
+
+  function mayerCard(d) {
+    var S = d.series, T = d.thresholds;
+    return M.timeChartCard({
+      title: "Mayer multiple: " + M.num(d.latest.mayer, 2) + "× its 200-day average" + (d.latest.mayer !== null && d.latest.mayer < T.mayer_bottom_max ? ", in the cheap zone" : d.latest.mayer > T.mayer_top_min ? ", in the expensive zone" : ""), sub: "price / average " + T.mayer_days + " days", log: false, dec: 2, tall: false, range: "10",
+      series: [{ name: "Mayer multiple", data: line(S, "mayer") }],
+      zones: zones(T.mayer_bottom_max, T.mayer_top_min, "below " + M.num(T.mayer_bottom_max, 1), "above " + M.num(T.mayer_top_min, 1)),
+      lines: [{ value: 1, label: "1.0 = average" }],
+      note: "What it tells us: how stretched the price is against its 200-day average. The zones are the commonly quoted levels " + M.num(T.mayer_bottom_max, 1) + " and " + M.num(T.mayer_top_min, 1) +
+        ", not a tested result. Ten years by default, because extreme early readings flatten the rest of the chart."
+    });
+  }
+
+  function drawdownCard(d) {
+    var S = d.series;
+    var falls = d.cycles.filter(function (c) { return c.complete && c.drawdown !== null; }).map(function (c) { return M.pct(c.drawdown, 0); });
+    return M.timeChartCard({
+      title: "Fall from the high: " + down(d.latest.drawdown) + " now" + (falls.length ? "; past bear markets ended " + falls.map(function (f) { return f.replace("−", ""); }).sort().join(", ") + " down" : ""), sub: "% below the highest close up to each day", dec: 1, unit: "%", tall: false,
+      series: [{ name: "From ATH", data: line(S, "drawdown", 100), tag: false }],
+      zero: true,
+      zones: d.thesis ? [{ from: -d.thesis.bottom.fall[1] * 100, to: -d.thesis.bottom.fall[0] * 100, color: M.css("--good"), label: "thesis bottom band " + M.num(d.thesis.bottom.fall[0] * 100, 0) + "–" + M.num(d.thesis.bottom.fall[1] * 100, 0) + "%" }] : [],
+      notes: d.cycles.filter(function (c) { return c.complete && c.low_date; }).map(function (c) {
+        return { date: c.low_date, value: c.drawdown * 100, below: true, text: c.low_date.slice(0, 4) + " low " + M.pct(c.drawdown, 0) };
+      }).concat(d.latest.drawdown !== null && d.latest.drawdown !== undefined ? [{ date: lastDate(S, "drawdown"), value: d.latest.drawdown * 100, below: true, text: "today " + M.pct(d.latest.drawdown, 0) }] : []),
+      note: "What it tells us: how deep the current fall is compared with past bear markets. The high uses only data up to each day." + (falls.length ? " Bear markets of completed cycles (known after the fact): " + falls.join(", ") + "." : "")
+    });
+  }
+
+  /* Price indexed to each halving day: x = days after the halving, so timeChartCard's
+     time axis does not fit; a local chart from the core primitives. */
+  function cycleCompareCard(d) {
+    var lines = d.cycle_index.filter(function (c) { return c.points.length > 1; });
+    var nowLine = lines[lines.length - 1];
+    var lead = nowLine ? (function () {
+      var last = nowLine.points[nowLine.points.length - 1], ahead = 0, compared = 0;
+      lines.slice(0, -1).forEach(function (c) {
+        var at = c.points.filter(function (p) { return p[0] <= last[0] && p[1] !== null; }).pop();
+        if (at) { compared += 1; if (at[1] < last[1]) { ahead += 1; } }
+      });
+      return compared ? "Day " + last[0] + " after the halving: this cycle stands " + (ahead === compared ? "above all " : ahead === 0 ? "below all " : "above " + ahead + " of ") + compared + " earlier cycles" : null;
+    })() : null;
+    var node = h("div", { class: "chart tall", role: "img", "aria-label": "Price since halving, cycles on a shared axis" });
+    var legend = h("div", { class: "legend" });
+    var card = h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: lead || "Each cycle since its halving" }), h("span", { class: "sub", text: "100 = price on halving day, log scale" })]),
+      legend, node,
+      h("p", { class: "note", text: "What it tells us: whether this cycle runs ahead of or behind earlier ones. Horizontal axis: days since halving (up to " + d.thresholds.cycle_horizon_days + "). Four cycles is a very small sample; lines lining up is not a forecast." })
+    ]);
+    if (!lines.length) { node.replaceWith(h("p", { class: "sub", text: "No data for this chart." })); return card; }
+    card.afterMount = function () {
+      var colors = lines.map(function (c, i) { return cycleColor(i === lines.length - 1 ? "now" : c.label); });
+      legend.replaceChildren.apply(legend, lines.map(function (c, i) {
+        return h("span", {}, [h("i", { class: "key-line", style: "background:" + colors[i] }), "cycle " + c.label]);
+      }));
+      var chart = M.makeChart(node);
+      var opt = M.chartBase();
+      opt.grid = { left: 56, right: 30, top: 14, bottom: 50 };
+      opt.xAxis = M.valueAxis({ scale: false, min: 0, max: d.thresholds.cycle_horizon_days, splitLine: { show: false },
+        axisLine: { lineStyle: { color: M.css("--axis") } }, axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: function (v) { return v + " d"; } } });
+      opt.yAxis = Object.assign(M.valueAxis(), { type: "log", logBase: 10, minorSplitLine: { show: false } });
+      opt.dataZoom = M.zoom([0], true);
+      opt.tooltip.formatter = function (params) {
+        return M.tooltipRows("day " + params[0].value[0] + " after halving", params.map(function (p) {
+          return { name: p.seriesName, color: p.color, value: M.num(p.value[1], 0) };
+        }));
+      };
+      opt.grid.right = 64;
+      opt.series = lines.map(function (c, i) {
+        var now = i === lines.length - 1;
+        return { name: "cycle " + c.label, type: "line", data: c.points, showSymbol: false, connectNulls: true, z: now ? 5 : 2,
+          lineStyle: { width: now ? 3 : 1.5, color: colors[i], opacity: now ? 1 : 0.75 }, itemStyle: { color: colors[i] },
+          endLabel: { show: true, formatter: c.label + (now ? " (now)" : ""), color: M.css("--ink"), fontSize: 12, fontWeight: now ? 700 : 500, distance: 6 },
+          labelLayout: { moveOverlap: "shiftY" } };
+      });
+      chart.setOption(opt);
+    };
+    return card;
+  }
+
+  function cycleTableCard(d) {
+    var rows = d.cycles.map(function (c) {
+      var soFar = c.complete ? "" : " (so far)";
+      return [
+        M.date(c.halving), usd(c.halving_price), M.date(c.high_date) + soFar, usd(c.high),
+        String(c.high_days_after_halving), c.low_date ? M.date(c.low_date) : null, c.low === null ? null : usd(c.low),
+        c.drawdown === null ? null : M.pct(c.drawdown, 0), c.low_days_after_high === null ? null : String(c.low_days_after_high)
+      ];
+    });
+    return h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: "Highs and lows of each cycle" }), h("span", { class: "sub", text: "highs and lows found after the fact" })]),
+      M.dataTable([
+        { label: "Halving", left: true }, { label: "Price on halving day" }, { label: "High: date", left: true }, { label: "High" },
+        { label: "Days after halving" }, { label: "Low: date", left: true }, { label: "Low" }, { label: "Fall" }, { label: "Days after high" }
+      ], rows),
+      h("p", { class: "note", text: "What it tells us: the timing and depth of past cycles. Daily closes. The high of a completed cycle is the start of its deepest fall, the low is the bottom of that fall, both before the next halving. " +
+        "In the current cycle the high is the highest close so far and the low is not known yet. These dates are known only in hindsight." })
+    ]);
+  }
+
+  function onchainCards(d) {
+    var on = d.onchain, S = d.series, T = d.thresholds, L = d.latest;
+    if (!on.available) {
+      return [h("section", { class: "card" }, [
+        h("div", { class: "card-head" }, [h("h2", { text: "On-chain indicators" })]),
+        h("p", { class: "sub", text: "MVRV Z-score, NUPL and the realised price need Coin Metrics data, which this build does not have." })
+      ])];
+    }
+    var sub = "last reading " + M.date(on.last_obs);
+    var warn = on.stale ? [banner(staleText(on, "On-chain data"))] : [];
+    var z = M.timeChartCard({
+      title: "MVRV Z-score", sub: sub, dec: 2, tall: false,
+      series: [{ name: "MVRV Z", data: line(S, "mvrv_z") }],
+      zones: zones(T.mvrv_z_bottom_max, T.mvrv_z_top_min, "below " + M.num(T.mvrv_z_bottom_max, 0), "above " + M.num(T.mvrv_z_top_min, 0)),
+      zero: true,
+      note: "What it tells us: how far market value is above the price holders paid. (Market cap − realised cap) / standard deviation of market cap over the whole history up to each day. " +
+        "Last reading: " + M.num(L.mvrv_z.value, 2) + " (" + M.date(L.mvrv_z.date) + ")."
+    });
+    var n = M.timeChartCard({
+      title: "NUPL", sub: sub, dec: 3, tall: false,
+      series: [{ name: "NUPL", data: line(S, "nupl") }],
+      zones: zones(T.nupl_bottom_max, T.nupl_top_min, "below " + M.num(T.nupl_bottom_max, 0), "above " + M.num(T.nupl_top_min, 1)),
+      zero: true,
+      note: "What it tells us: the share of market value that is unrealised profit. Net unrealised profit/loss = 1 − 1/MVRV. Last reading: " + M.num(L.nupl.value, 2) + " (" + M.date(L.nupl.date) + ")."
+    });
+    var r = compactAxis(M.timeChartCard({
+      title: "Price and the realised price", sub: sub, log: true, unit: "USD", dec: 0, tall: false,
+      series: [{ name: "BTC price", data: line(S, "price") }, { name: "Realised price", data: line(S, "realised_price"), color: M.css("--series-3") }],
+      note: "What it tells us: whether the price is above the average holder's cost. Realised price = realised cap / supply: the average price at which coins last moved. " +
+        "Last reading: " + usd(L.realised_price.value) + " (" + M.date(L.realised_price.date) + ")."
+    }));
+    [z, n, r].forEach(function (card) { addUnderHead(card, warn.map(function (b) { return b.cloneNode(true); })); });
+    return [z, n, r];
+  }
+
+  function fearGreedCard(d) {
+    var fg = d.fear_greed, T = d.thresholds;
+    if (!fg.available) { return null; }
+    var card = M.timeChartCard({
+      title: "Fear & Greed", sub: "alternative.me, last reading " + M.date(fg.last_obs), dec: 0, tall: false,
+      series: [{ name: "Fear & Greed", data: line(d.series, "fear_greed") }],
+      zones: zones(T.fear_greed_bottom_max, T.fear_greed_top_min, "below " + T.fear_greed_bottom_max, "above " + T.fear_greed_top_min),
+      note: "What it tells us: crowd mood, extreme fear or greed. A sentiment index from 0 to 100, daily since 2018."
+    });
+    return fg.stale ? addUnderHead(card, [banner(staleText(fg, "Fear & Greed data"))]) : card;
+  }
+
+  /* The checklist's time rule and the thesis window differ on purpose: say so under the table. */
+  function timeRuleNote(d) {
+    var row = d.checklist.bottom.rows.filter(function (r) { return r.key === "days_since_ath"; })[0];
+    if (!row) { return null; }
+    var text = "Days since ATH: the " + row.rule + " day window is the tracker's rule, fixed before this cycle's bottom and not moved after the fact.";
+    if (row.window_end) { text += " It ended on " + M.date(row.window_end) + " without the checklist confirming a bottom."; }
+    if (d.thesis && d.thesis.set_on) {
+      text += " The cycle thesis above uses its own window (" + d.thesis.bottom.months[0] + " to " + d.thesis.bottom.months[1] + " months after the peak), set on " + M.date(d.thesis.set_on) + "; it is tested on its own fail conditions.";
+    }
+    return h("p", { class: "note", text: text });
+  }
+
+  function checklistCard(d) {
+    var C = d.checklist;
+    function table(block) {
+      var DEC = { days_since_ath: 0, months_since_halving: 1, fear_greed: 0 };
+      return M.dataTable([{ label: "Condition", left: true }, { label: "Met", left: true }, { label: "Reading" }, { label: "Threshold", left: true }, { label: "Weight" }],
+        block.rows.map(function (row) {
+          var value = row.value === null ? null : row.key === "pi_cycle" ? (row.value ? "active" : "inactive")
+            : M.num(row.value, DEC[row.key] === undefined ? 2 : DEC[row.key]);
+          var met = row.met === null ? "no data" + (row.note ? " (" + row.note + ")" : "") : row.met ? "yes" : "no";
+          if (row.window_end) { met = "no, window ended " + M.date(row.window_end); }
+          return [row.label, met, value, row.rule, M.num(row.weight, 1)];
+        }));
+    }
+    function summary(block, what) {
+      return "Met " + block.met + " of " + block.count + " conditions " + what + " (" + block.evaluable + " with data); weighted score " +
+        (block.weighted_ratio === null ? "–" : M.num(block.weighted_ratio * 100, 0) + "%") + ".";
+    }
+    return h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: "Bottom checklist: " + C.bottom.met + " of " + C.bottom.evaluable + " checkable signals met" }), h("span", { class: "sub", text: "untested" })]),
+      banner("What it tells us: how many classic bottom or top conditions hold right now. Rules and weights from the earlier btc-bottom-tracker project. They were never tested on history; this describes current readings, it is not a signal. " +
+        "Stale on-chain data counts as missing."),
+      h("h3", { text: "Bottom" }), h("p", { class: "sub", text: summary(C.bottom, "for a bottom") }), table(C.bottom),
+      timeRuleNote(d),
+      h("h3", { text: "Top" }), h("p", { class: "sub", text: summary(C.top, "for a top") }), table(C.top)
+    ]);
+  }
+
+  /* Macro risk-off count of btc-bottom-tracker: context beside the checklist, not part of it. */
+  function riskOffCard(d) {
+    var R = d.risk_off;
+    if (!R) { return null; }
+    function reading(row) {
+      if (row.value === null) { return null; }
+      if (row.key === "etf_flows_7d") { return M.num(row.value / 1e9, 2) + " bn USD"; }
+      if (row.key === "m2_yoy") { return M.num(row.value, 1) + "%"; }
+      return (row.value > 0 ? "+" : "") + M.num(row.value, 2) + " " + row.unit;
+    }
+    var rows = R.rows.map(function (row) {
+      var met = row.met === null ? "no data" + (row.note ? " (" + row.note + ")" : "") : row.met ? "yes" : "no";
+      return [row.label, met, reading(row), (row.rule[0] === "gt" ? "> " : "< ") + M.num(row.rule[1], 0) + " (" + row.meaning + ")",
+        row.date ? M.date(row.date) : null];
+    });
+    var nodes = [
+      h("div", { class: "card-head" }, [h("h2", { text: "Macro backdrop: " + R.met + " of " + R.evaluable + " conditions work against risky assets" }),
+        h("span", { class: "sub", text: R.met + " of " + R.count + " conditions met (" + R.evaluable + " with data), as of " + M.date(R.as_of) })]),
+      M.dataTable([{ label: "Condition", left: true }, { label: "Met", left: true }, { label: "Reading" }, { label: "Risk-off when", left: true }, { label: "Reading of", left: true }], rows),
+      h("p", { class: "note", text: "What it tells us: whether money conditions are working against risky assets such as Bitcoin. Each condition that holds is one more headwind. " +
+        "Rules from btc-bottom-tracker, never tested on history; context, not a signal, and not part of the bottom/top checklist. " +
+        "Changes are against the value " + R.delta_days + " days earlier. The dollar is DXY here (the tracker uses FRED's broad dollar index), so the two can differ near zero." })
+    ];
+    var card = h("section", { class: "card" }, nodes);
+    var cards = [card];
+    var H = R.history;
+    var hist = H ? M.points(H.dates, H.macro_count) : [];
+    if (hist.length) {
+      cards.push(M.timeChartCard({
+        title: "Risk-off count over time", source: "FRED, Yahoo Finance", sub: "Fed funds, dollar and M2 (0 to 3), weekly", dec: 0, tall: false, range: "10",
+        series: [{ name: "Conditions met", data: hist, step: true, color: M.seriesColor(2) }],
+        note: "What it tells us: how often the macro backdrop has leaned against risk, and for how long. The ETF condition is left out because its source keeps only about a month. " +
+          "A week counts only when all three readings exist."
+      }));
+    }
+    var E = R.etf;
+    if (E && E.available && E.daily.length) {
+      var node = h("div", { class: "chart", role: "img", "aria-label": "Daily net flows of US spot Bitcoin ETFs" });
+      var etfCard = h("section", { class: "card", "data-source": "SoSoValue" }, [
+        h("div", { class: "card-head" }, [h("h2", { text: "US spot Bitcoin ETF flows" }), h("span", { class: "sub", text: "daily net flow, bn USD, SoSoValue, last " + E.daily.length + " sessions" })]),
+        node,
+        h("p", { class: "note", text: "What it tells us: whether money is entering or leaving Bitcoin through the US ETFs. Bars below zero are net outflows. The 7-day sum in the table above is the tracker's ETF condition." })
+      ]);
+      etfCard.afterMount = function () {
+        var chart = M.makeChart(node);
+        var opt = M.chartBase();
+        opt.grid = { left: 56, right: 14, top: 14, bottom: 30 };
+        opt.xAxis = M.timeAxis();
+        opt.yAxis = M.valueAxis({ scale: false });
+        opt.tooltip.formatter = function (params) {
+          var iso = window.echarts.format.formatTime("yyyy-MM-dd", params[0].value[0]);
+          return M.tooltipRows(M.date(iso), [{ name: "Net flow", color: params[0].color, value: M.num(params[0].value[1], 2) + " bn USD" }]);
+        };
+        opt.series = [{ name: "Net flow", type: "bar", barMaxWidth: 14,
+          data: E.daily.map(function (p) { return { value: [p[0], p[1] === null ? null : p[1] / 1e9],
+            itemStyle: { color: p[1] !== null && p[1] < 0 ? M.css("--crit") : M.css("--good") } }; }) }];
+        chart.setOption(opt);
+      };
+      cards.push(etfCard);
+    }
+    return cards;
+  }
+
+  /* Cycle projection of btc-bottom-tracker (step 28): falls and rises of past cycles extended by one step. */
+  function projectionCard(d) {
+    var P = d.projection;
+    if (!P) { return null; }
+    var C = P.current;
+    var node = h("div", { class: "chart", role: "img", "aria-label": "Fall from cycle high to low, by cycle, with the extrapolated band" });
+    var where = { above: "is still shallower than", inside: "is inside", below: "is already deeper than" }[C.position];
+    var peakText = P.next_high_band[1] < C.high ? "The whole band for the next high lies below the current high: if the shrinking rises continued, the next peak would not beat it."
+      : P.next_high_band[0] < C.high ? "The band for the next high includes the current high." : "The whole band for the next high lies above the current high.";
+    var cycleRows = P.cycles.map(function (c) {
+      return [c.label, M.date(c.high_date), usd(c.high, c.high < 100 ? 2 : 0), M.date(c.low_date), usd(c.low, c.low < 100 ? 2 : 0), M.pct(c.fall, 1),
+        "×" + M.num(c.rise_to_next, 1) + " (to " + c.next_high_label + ")"];
+    });
+    var methodRows = P.methods.map(function (m) {
+      return [m.label, M.pct(m.fall, 1), usd(m.bottom), m.rise === null ? null : "×" + M.num(m.rise, 2), usd(m.next_high)];
+    });
+    var card = h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: "If falls keep shrinking, the bottom lands at " + M.num(P.bottom_band[0] / 1000, 0) + "k to " + M.num(P.bottom_band[1] / 1000, 0) + "k USD" }), h("span", { class: "sub", text: "fall from each cycle high; shaded: the extrapolated band; " + P.cycles.length + " cycles, not a forecast" })]),
+      M.statTiles([
+        { name: "Cycle high", value: usd(C.high), detail: M.date(C.high_date) },
+        { name: "Deepest fall so far", value: M.pct(C.deepest_fall, 1), detail: "low " + usd(C.low_so_far) + ", " + M.date(C.low_date) },
+        { name: "Bottom band", value: M.num(P.bottom_band[0], 0) + " – " + usd(P.bottom_band[1]), detail: "fall " + M.pct(P.fall_band[1], 1) + " to " + M.pct(P.fall_band[0], 1) },
+        { name: "Next high band", value: M.num(P.next_high_band[0], 0) + " – " + usd(P.next_high_band[1]), detail: "rise ×" + M.num(P.rise_band[0], 1) + " to ×" + M.num(P.rise_band[1], 1) + " from the bottom band" }
+      ]),
+      node,
+      h("p", { class: "note", text: "The deepest fall of this cycle so far (" + M.pct(C.deepest_fall, 0) + ") " + where + " the extrapolated band. " + peakText +
+        (P.rise_below_one ? " One method puts the next rise below ×1, so the pattern is running out and the peak band means little." : "") }),
+      M.dataTable([{ label: "Cycle", left: true }, { label: "High: date", left: true }, { label: "High" }, { label: "Low: date", left: true }, { label: "Low" }, { label: "Fall" }, { label: "Low to next high", left: true }], cycleRows),
+      M.dataTable([{ label: "Method", left: true }, { label: "Fall" }, { label: "Bottom" }, { label: "Rise" }, { label: "Next high" }], methodRows),
+      h("p", { class: "note", text: "What it tells us: where the bottom and the next high would land if each cycle again fell a little less and rose a lot less than the one before. " +
+        "Falls are extended in percent, rises as multiples on a log scale, each by four simple methods; the band runs from the lowest to the highest. " +
+        "A narrow band is not precision: every method reads the same " + P.cycles.length + " points. Highs and lows are daily closes found after the fact, so the numbers differ by a few percent from intraday figures. " +
+        "Idea from btc-bottom-tracker; not part of the checklist and not a signal." })
+    ]);
+    card.afterMount = function () {
+      var labels = P.cycles.map(function (c) { return c.label; }).concat([C.label + " (so far)"]);
+      var values = P.cycles.map(function (c) { return c.fall * 100; }).concat([C.deepest_fall * 100]);
+      var chart = M.makeChart(node);
+      var opt = M.chartBase();
+      opt.tooltip.trigger = "item";
+      opt.tooltip.formatter = function (p) { return M.tooltipRows(p.name, [{ name: "Fall from the high", color: p.color, value: M.num(p.value, 1) + "%" }]); };
+      opt.grid = { left: 56, right: 14, top: 14, bottom: 30 };
+      opt.xAxis = { type: "category", data: labels, axisTick: { show: false }, axisLine: { lineStyle: { color: M.css("--axis") } }, axisLabel: { color: M.css("--muted"), fontSize: 11 } };
+      opt.yAxis = M.valueAxis({ scale: false, min: -100, max: 0, axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: function (v) { return v + "%"; } } });
+      opt.series = [{ name: "Fall from the high", type: "bar", barMaxWidth: 46,
+        data: values.map(function (v, i) { return { value: v, itemStyle: { color: i === values.length - 1 ? M.seriesColor(0) : M.css("--muted") } }; }),
+        label: { show: true, position: "bottom", color: M.css("--ink-2"), fontSize: 11, formatter: function (p) { return M.num(p.value, 0) + "%"; } },
+        markArea: { silent: true, data: [[{ yAxis: P.fall_band[0] * 100, itemStyle: { color: M.alpha(M.seriesColor(1), 0.18) } }, { yAxis: P.fall_band[1] * 100 }]] } }];
+      chart.setOption(opt);
+    };
+    return card;
+  }
+
+  /* Where the next cycle high would land: the thesis' peak window at the prices that the shrinking rises of past cycles point to,
+     under two shapes of shrinking (crypto.py next_peak_scenarios). */
+  var DECAY_SHORT = { fixed_step: "shrinks by the same step", fixed_share: "shrinks by the same share" };
+  var BASIS_SHORT = { bottom_to_top: "bottom → next high", peak_to_peak: "high → next high" };
+  function kUsd(v) { return v >= 1000 ? M.num(v / 1000, 0) + "k" : M.num(v, 0); }
+  function nextPeakCard(d) {
+    var P = d.projection, T = d.thesis;
+    var NP = P && P.next_peak;
+    if (!NP || !T || !NP.by_decay.fixed_step || !NP.by_decay.fixed_share) { return null; }
+    var H = NP.old_high, fs = NP.by_decay.fixed_step, fh = NP.by_decay.fixed_share, B = T.bottom, N = T.next_peak;
+    var colors = { fixed_step: M.css("--series-3"), fixed_share: M.css("--series-6") };
+    var title = fs[1] < H && fh[0] > H ? "A new Bitcoin high next cycle hinges on one assumption: how fast the rises keep shrinking"
+      : fs[1] < H && fh[1] < H ? "Both ways of extending past cycles put the next high below the old one"
+      : fs[0] > H && fh[0] > H ? "Both ways of extending past cycles put the next high above the old one"
+      : "Past cycles point to a next high of " + kUsd(Math.min(fs[0], fh[0])) + " to " + kUsd(Math.max(fs[1], fh[1])) + " USD";
+    function sc(basis, decay) { return NP.scenarios.filter(function (s) { return s.basis === basis && s.decay === decay; })[0] || null; }
+    var b2t = sc("bottom_to_top", "fixed_step"), p2p = sc("peak_to_peak", "fixed_step");
+    function seq(s) { return s ? s.multiples.map(function (m) { return "×" + M.num(m, m < 10 ? 1 : 0); }).join(", ") : ""; }
+    var node = h("div", { class: "chart tall", role: "img", "aria-label": "Bitcoin price with the thesis bottom zone and the two projected zones for the next high" });
+    var legend = h("div", { class: "legend" }, [
+      h("span", {}, [h("i", { class: "key-line", style: "background:" + M.seriesColor(0) }), "BTC price (weekly close)"]),
+      h("span", {}, [h("i", { class: "key-line", style: "background:" + M.css("--ink-2") }), "old high " + M.num(H, 0) + " USD"]),
+      h("span", {}, [h("i", { class: "key-box", style: "background:" + M.css("--good") }), "thesis bottom zone"]),
+      h("span", {}, [h("i", { class: "key-box", style: "background:" + colors.fixed_step }), "next high if each rise " + DECAY_SHORT.fixed_step]),
+      h("span", {}, [h("i", { class: "key-box", style: "background:" + colors.fixed_share }), "next high if each rise " + DECAY_SHORT.fixed_share])
+    ]);
+    var rows = NP.scenarios.map(function (s) {
+      var hc = s.hindcast;
+      return [BASIS_SHORT[s.basis], DECAY_SHORT[s.decay], "×" + M.num(s.multiple_band[0], 2) + " – ×" + M.num(s.multiple_band[1], 2),
+        M.num(s.band[0], 0) + " – " + usd(s.band[1]),
+        { text: s.above_old_high === "all" ? "above" : s.above_old_high === "none" ? "below" : "straddles", cls: s.above_old_high === "all" ? "pos-t" : s.above_old_high === "none" ? "neg-t" : "" },
+        hc ? M.num(hc.price_band[0], 0) + " – " + usd(hc.price_band[1]) : "–",
+        hc ? { text: hc.inside ? "hit" : "missed", cls: hc.inside ? "pos-t" : "neg-t" } : "–"];
+    });
+    var methodRows = [];
+    NP.scenarios.forEach(function (s) {
+      s.methods.forEach(function (m) { methodRows.push([BASIS_SHORT[s.basis] + ", " + DECAY_SHORT[s.decay], m.label, "×" + M.num(m.multiple, 2), usd(m.next_high)]); });
+    });
+    var hcStep = p2p && p2p.hindcast, hcShare = sc("peak_to_peak", "fixed_share");
+    hcShare = hcShare && hcShare.hindcast;
+    var back = hcStep && hcShare ? "One cycle back, on the highs known before " + hcStep.label + "'s cycle top, the same-step rule would have put that top at " +
+      M.num(hcStep.price_band[0], 0) + " to " + money(hcStep.price_band[1]) + " and the same-share rule at " + M.num(hcShare.price_band[0], 0) + " to " + money(hcShare.price_band[1]) +
+      "; it came at " + money(hcStep.price) + " on " + M.date(hcStep.date) + ". That favours the same-share shape, but it is one observation, not a test. " : "";
+    var card = h("section", { class: "card", id: "next-high" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: title }), h("span", { class: "sub", text: "BTC price, log scale; boxes: the thesis windows at the prices past cycles point to; " + P.cycles.length + " cycles; the author's own statistics, not a forecast" })]),
+      M.statTiles([
+        { name: "Old high (close)", value: usd(H), detail: M.date(NP.old_high_date) },
+        { name: "Next high, rises shrink by the same step", value: kUsd(fs[0]) + " – " + kUsd(fs[1]) + " USD", detail: fs[1] < H ? "below the old high" : fs[0] > H ? "above the old high" : "around the old high" },
+        { name: "Next high, rises shrink by the same share", value: kUsd(fh[0]) + " – " + kUsd(fh[1]) + " USD", detail: fh[1] < H ? "below the old high" : fh[0] > H ? "above the old high" : "around the old high" },
+        { name: "Peak window of the thesis", value: monthYear(N.window[0]) + " – " + monthYear(N.window[1]), detail: "12–18 months after the halving of ~" + monthYear(N.halving_estimate) }
+      ]),
+      legend, node,
+      h("p", { class: "note", text: "What it tells us: Bitcoin's cycles have shrunk. Each rise from a cycle bottom to the next high was smaller than the one before (" + seq(b2t) +
+        "), and so was each step from one high to the next (" + seq(p2p) + "). Everyone agrees on that; the projections differ on the shape of the shrinking. " +
+        "If each rise shrinks by about the same step (the log of the multiple falls in a straight line), the multiple reaches ×1 within a cycle or two and the next high lands at " +
+        M.num(fs[0], 0) + " to " + money(fs[1]) + (fs[1] < H ? ", below the old high" : "") + ". " +
+        "If each rise shrinks by about the same share (the log of the multiple falls by a constant fraction, a diminishing-returns curve), the multiple tends towards ×1 but stays above it and the next high lands at " +
+        M.num(fh[0], 0) + " to " + money(fh[1]) + (fh[0] > H ? ", above the old high" : "") + ". The commentators who expect a higher high next cycle use a curve of the second kind. " + back }),
+      h("p", { class: "note", text: "Method and limits: highs and lows are daily closes found after the fact; each line has " + (b2t ? b2t.multiples.length : 4) + " points, extended one step by four simple rules (linear trend over all or the last three cycles, average change, last change); a box runs from the lowest to the highest rule over both bases. " +
+        "The bottom-based rows start from the projected bottom band (" + M.num(P.bottom_band[0], 0) + " to " + money(P.bottom_band[1]) + "), the high-to-high rows from the old high, so they do not depend on where the bottom lands. " +
+        "The same-share shape cannot produce a multiple below ×1, so high to high it assumes a new high rather than testing for one. The time span of the boxes is the thesis window, not a projection. Not part of the checklist and not a signal." }),
+      M.dataTable([{ label: "Measured", left: true }, { label: "Each rise…", left: true }, { label: "Next multiple" }, { label: "Next high" }, { label: "vs old high" },
+        { label: "One cycle back: top called at" }, { label: "Result" }], rows),
+      h("details", { class: "more" }, [h("summary", { text: "Each rule, one by one (" + methodRows.length + " rows)" }),
+        M.dataTable([{ label: "Scenario", left: true }, { label: "Rule", left: true }, { label: "Next multiple" }, { label: "Next high" }], methodRows)])
+    ]);
+    card.afterMount = function () {
+      var price = line(d.series, "price").filter(function (p) { return p[0] >= "2018-01-01"; });
+      var endIso = new Date(new Date(N.window[1]).getTime() + 1000 * 86400 * 120).toISOString().slice(0, 10);
+      var chart = M.makeChart(node);
+      var opt = M.chartBase();
+      var narrow = node.clientWidth < 640;
+      opt.grid = { left: 56, right: narrow ? 16 : 150, top: 18, bottom: 50 };
+      opt.xAxis = M.timeAxis({ min: "2018-01-01", max: endIso });
+      opt.yAxis = Object.assign(M.valueAxis({}), { type: "log", logBase: 10, min: 2000, max: 300000, minorSplitLine: { show: false },
+        axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: compactLabel } });
+      opt.dataZoom = M.zoom([0], true);
+      opt.tooltip.formatter = function (params) {
+        var iso = window.echarts.format.formatTime("yyyy-MM-dd", params[0].value[0]);
+        return M.tooltipRows(M.date(iso), params.filter(function (p) { return p.value[1] !== null; }).map(function (p) {
+          return { name: p.seriesName, color: p.color, value: M.num(p.value[1], 0) + " USD" };
+        }));
+      };
+      function box(lo, hi, x0, x1, color, text) {
+        return [{ xAxis: x0, yAxis: lo, itemStyle: { color: M.alpha(color, 0.22), borderColor: color, borderWidth: 1 },
+          label: { show: true, position: narrow ? "insideTop" : "right", distance: 6, color: M.css("--ink"), fontSize: 11, fontWeight: 600, formatter: text } }, { xAxis: x1, yAxis: hi }];
+      }
+      var halvings = (d.halvings || []).filter(function (iso) { return iso >= "2018-01-01"; });
+      opt.series = [{
+        name: "BTC price", type: "line", showSymbol: false, data: price, lineStyle: { width: 1.8, color: M.seriesColor(0) }, itemStyle: { color: M.seriesColor(0) }, z: 5,
+        endLabel: M.endTag(M.seriesColor(0), function (v) { return kUsd(v); }),
+        markLine: { silent: true, symbol: "none", data: [
+          { yAxis: H, lineStyle: { color: M.css("--ink-2"), type: "dashed", width: 1 },
+            label: { show: true, position: "insideStartTop", color: M.css("--ink-2"), fontSize: 11, formatter: "old high " + kUsd(H) + " (" + monthYear(NP.old_high_date) + ")" } }
+        ].concat(halvings.concat([N.halving_estimate]).map(function (iso, i, all) {
+          return { xAxis: iso, lineStyle: { color: M.css("--muted"), type: "dotted", width: 1 },
+            label: { show: true, position: "end", color: M.css("--muted"), fontSize: 11, formatter: (i === all.length - 1 ? "halving ~" : "halving ") + iso.slice(0, 4) } };
+        })) },
+        markArea: { silent: true, data: [
+          box(B.zone[0], B.zone[1], B.window[0], B.window[1], M.css("--good"), "bottom zone\n" + kUsd(B.zone[0]) + "–" + kUsd(B.zone[1])),
+          box(fs[0], fs[1], N.window[0], N.window[1], colors.fixed_step, "same step\n" + kUsd(fs[0]) + "–" + kUsd(fs[1])),
+          box(fh[0], fh[1], N.window[0], N.window[1], colors.fixed_share, "same share\n" + kUsd(fh[0]) + "–" + kUsd(fh[1]))
+        ] }
+      }];
+      chart.setOption(opt);
+    };
+    return card;
+  }
+
+  /* How much new capital a price needs: target market cap / assumed MVRV minus realised cap today (crypto.py capital_needed). */
+  function tn(v, dec) { return v === null || v === undefined ? "–" : M.num(v / 1e12, dec === undefined ? (Math.abs(v) < 1e13 ? 2 : 1) : dec) + " tn USD"; }
+  function capitalCard(d) {
+    var C = d.capital;
+    if (!C || !C.curves || !C.curves.length) { return null; }
+    var run = C.runs.length ? C.runs[C.runs.length - 1] : null;
+    var last = C.multiples[C.multiples.length - 1], cost = C.multiples[0];
+    var lastLabel = last.key === "cost" ? null : last.label.replace(/^valued like the /, "").replace(/ \(.*$/, "");
+    var forecasts = C.targets.filter(function (t) { return t.kind === "forecast"; }).sort(function (a, b) { return a.price - b.price; });
+    var lo = forecasts[0], hi = forecasts[forecasts.length - 1];
+    function needAt(t, key) { return t.needs[key]; }
+    function runs(t, key) { return t.vs_last_run ? t.vs_last_run[key] : null; }
+    function times(x) { return x === null || x === undefined ? "–" : x <= 0 ? "none needed" : "×" + M.num(x, x < 10 ? 1 : 0); }
+    function who(t) { return t.kind === "data" ? "the old high (" + monthYear(t.published) + ")" : t.who + ", " + t.by; }
+    var title = lo && hi && lastLabel
+      ? "Valued like the " + lastLabel + ", " + kUsd(lo.price) + " USD needs " + tn(Math.max(0, needAt(lo, last.key))) + " of new money; " + kUsd(hi.price) + " needs " + tn(needAt(hi, last.key)) +
+        (run && runs(hi, last.key) > 0 ? ", " + M.num(runs(hi, last.key), 0) + " times the whole last bull run" : "")
+      : "How much new capital each Bitcoin price would need";
+    var peakSeq = C.cycles.filter(function (c) { return c.mvrv_high !== null; }).map(function (c) { return M.num(c.mvrv_high, 1); });
+    var node = h("div", { class: "chart tall", role: "img", "aria-label": "New capital needed against the Bitcoin price, one line per assumed valuation multiple" });
+    function color(m) {
+      if (m.key === "cost") { return M.css("--ink-2"); }
+      var label = m.key.replace("peak_", "");
+      return m === last ? cycleColor("now") : cycleColor(label);
+    }
+    var legend = h("div", { class: "legend" }, C.multiples.map(function (m) {
+      return h("span", {}, [h("i", { class: "key-line", style: "background:" + color(m) }), m.key === "cost" ? "valued at what holders paid (MVRV 1)" : m.label]);
+    }));
+    var rows = C.targets.slice().sort(function (a, b) { return a.price - b.price; }).map(function (t) {
+      return [usd(t.price), who(t), t.published && t.kind === "forecast" ? M.date(t.published) : "–", tn(t.market_cap),
+        tn(needAt(t, last.key)), times(runs(t, last.key)), tn(needAt(t, cost.key)), times(runs(t, cost.key))];
+    });
+    var allRows = C.targets.slice().sort(function (a, b) { return a.price - b.price; }).map(function (t) {
+      return [usd(t.price), who(t)].concat(C.multiples.map(function (m) { return tn(needAt(t, m.key)); }));
+    });
+    var cycleRows = C.cycles.map(function (c) {
+      var r = C.runs.filter(function (x) { return x.to_date === c.high_date; })[0];
+      return [c.label, M.date(c.high_date), c.mvrv_high === null ? "–" : M.num(c.mvrv_high, 2), c.low_date ? M.date(c.low_date) : "–",
+        c.mvrv_low === null ? "–" : M.num(c.mvrv_low, 2), r ? tn(r.gain) : "–", r ? "×" + M.num(r.multiple, 1) : "–"];
+    });
+    var links = forecasts.filter(function (t) { return t.url; }).map(function (t) {
+      return h("li", {}, [t.who + ", " + usd(t.price) + " by " + t.by + " (published " + M.date(t.published) + "): ", h("a", { href: t.url, rel: "noopener", target: "_blank", text: "source" })]);
+    });
+    var card = h("section", { class: "card", id: "capital", "data-source": "Coin Metrics Community (realised cap, MVRV, supply); forecasts as linked; own calculation", "data-asof": C.as_of }, [
+      h("div", { class: "card-head" }, [h("h2", { text: title }), h("span", { class: "sub", text: "New money needed (trillion USD) by BTC price (log scale), one line per valuation; own calculation, not a forecast" })]),
+      C.stale ? banner("On-chain data stop on " + M.date(C.as_of) + ", more than a week before the price: the starting point is old.") : null,
+      M.statTiles([
+        { name: "Money in Bitcoin at cost (realised cap)", value: tn(C.realised_cap), detail: "on " + M.date(C.as_of) + "; market cap " + tn(C.market_cap) },
+        { name: "Valuation now (MVRV)", value: M.num(C.mvrv, 2), detail: C.mvrv < 1 ? "below what holders paid" : "above what holders paid" },
+        run ? { name: "The last bull run added", value: tn(run.gain), detail: "realised cap " + monthYear(run.from_date) + " – " + monthYear(run.to_date) } : null,
+        { name: "Valuation at each cycle peak", value: peakSeq.join(" → "), detail: "MVRV at the " + C.cycles.filter(function (c) { return c.mvrv_high !== null; }).map(function (c) { return c.high_date.slice(0, 4); }).join(", ") + " highs" }
+      ].filter(Boolean)),
+      legend, node,
+      h("p", { class: "note", text: "What it tells us: how much money would have to come into Bitcoin for a price to be reached. A price is a market cap (price × " + M.num(C.supply_at / 1e6, 1) + " million coins by " + monthYear(C.supply_date) + "). " +
+        "Realised cap, every coin valued at the price it last moved, is the closest on-chain measure of the money holders have put in: " + tn(C.realised_cap) + " today. " +
+        "At a cycle peak the market is worth a multiple of that (MVRV); the multiple has fallen every cycle (" + peakSeq.join(", ") + "). " +
+        "So a price needs new capital of market cap ÷ multiple − realised cap today. Each line takes one multiple: the higher the euphoria at the top, the less money a price needs. " +
+        "Valued like the last peak (MVRV " + M.num(last.mvrv, 1) + "), the price can reach " + kUsd(C.curves[C.curves.length - 1].break_even) + " USD with no new money at all; " +
+        "for any price to hold at what holders paid (MVRV 1, where past bottoms sat), the whole market cap has to be paid in. " +
+        (run ? "For scale: from the " + monthYear(run.from_date) + " low to the " + monthYear(run.to_date) + " high, realised cap grew by " + tn(run.gain) + ". " : "") }),
+      M.dataTable([{ label: "Price" }, { label: "Whose number", left: true }, { label: "Published" }, { label: "Market cap" },
+        { label: "New money, valued like the last peak" }, { label: "× last bull run" }, { label: "New money, valued at cost" }, { label: "× last bull run" }], rows),
+      h("p", { class: "note", text: "Method and limits: realised cap is an upper bound of new money. It rises whenever a coin moves at a higher price than before, also between two existing holders, so part of its growth is coins changing hands, not money arriving; coins lost for good stay in it at their old price. " +
+        "The multiple at the target is an assumption; the lines show how much the answer depends on it. Supply follows the issuance schedule to the middle of the thesis peak window. " +
+        "Forecast prices are reference points published by others, dated; they are not this page's view and they get revised (Standard Chartered halved its targets on 4 Dec 2026). Highs and lows are found after the fact. Not part of the checklist and not a signal." }),
+      h("details", { class: "more" }, [h("summary", { text: "Every price against every multiple (" + allRows.length + " rows)" }),
+        M.dataTable([{ label: "Price" }, { label: "Whose number", left: true }].concat(C.multiples.map(function (m) { return { label: m.key === "cost" ? "MVRV 1" : "MVRV " + M.num(m.mvrv, 1) + " (" + m.label.replace(/^valued like the /, "").replace(/ \(.*$/, "") + ")" }; })), allRows)]),
+      h("details", { class: "more" }, [h("summary", { text: "Valuation and realised cap in past cycles (" + cycleRows.length + " rows)" }),
+        M.dataTable([{ label: "Cycle", left: true }, { label: "High" }, { label: "MVRV at high" }, { label: "Low" }, { label: "MVRV at low" }, { label: "Realised cap added, previous low → high" }, { label: "Realised cap ×" }], cycleRows)]),
+      links.length ? h("details", { class: "more" }, [h("summary", { text: "Sources of the forecast prices" }), h("ul", {}, links)]) : null
+    ].filter(Boolean));
+    card.afterMount = function () {
+      var chart = M.makeChart(node);
+      var opt = M.chartBase();
+      var narrow = node.clientWidth < 640;
+      opt.grid = { left: 56, right: narrow ? 16 : 190, top: 18, bottom: 50 };
+      opt.xAxis = Object.assign(M.valueAxis({}), { type: "log", logBase: 10, min: C.price_range[0], max: C.price_range[1], minorSplitLine: { show: false },
+        splitLine: { show: false }, axisLine: { show: true, lineStyle: { color: M.css("--axis") } }, axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: function (v) { return kUsd(v); } } });
+      opt.yAxis = M.valueAxis({ scale: false, min: 0, axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: function (v) { return v + " tn"; } } });
+      opt.tooltip.trigger = "axis";
+      opt.tooltip.formatter = function (params) {
+        return M.tooltipRows("BTC at " + usd(params[0].value[0]), params.filter(function (p) { return p.value[1] !== null; }).map(function (p) {
+          return { name: p.seriesName, color: p.color, value: M.num(p.value[1], 2) + " tn USD" };
+        }));
+      };
+      var marks = C.targets.map(function (t, i) {
+        return { xAxis: t.price, lineStyle: { color: M.css(t.kind === "data" ? "--ink-2" : "--muted"), type: t.kind === "data" ? "dashed" : "dotted", width: 1 },
+          label: { show: true, position: "insideEndTop", color: M.css("--ink-2"), backgroundColor: M.css("--page"), padding: [1, 3], fontSize: 11, formatter: narrow ? kUsd(t.price) : (t.kind === "data" ? "old high " : t.who.replace(" (base case)", "") + " " + (t.by || "").replace("end ", "") + " ") + kUsd(t.price) } };
+      });
+      opt.series = C.multiples.map(function (m, i) {
+        var curve = C.curves[i], main = m === last || m.key === "cost";
+        var pts = curve.points.filter(function (p) { return p[1] >= 0; }).map(function (p) { return [p[0], p[1] / 1e12]; });
+        if (curve.break_even > C.price_range[0]) { pts.unshift([curve.break_even, 0]); }
+        var s = { name: m.key === "cost" ? "MVRV 1 (at cost)" : "MVRV " + M.num(m.mvrv, 1) + " (" + m.key.replace("peak_", "") + " cycle peak)", type: "line", showSymbol: false, data: pts, z: main ? 5 : 3,
+          lineStyle: { width: main ? 2.6 : 1.4, color: color(m), opacity: main ? 1 : 0.8, type: m.key === "cost" ? "solid" : "solid" }, itemStyle: { color: color(m) },
+          endLabel: narrow ? { show: false } : { show: true, color: M.css("--ink"), fontSize: 11, fontWeight: main ? 700 : 500, distance: 6,
+            formatter: function (p) { return (m.key === "cost" ? "at cost" : "like " + m.label.replace(/^valued like the /, "").replace(/ \(.*$/, "")) + ": " + M.num(p.value[1], 1) + " tn"; } },
+          labelLayout: { moveOverlap: "shiftY" } };
+        if (i === 0) {
+          s.markLine = { silent: true, symbol: "none", data: marks.concat(run ? [{ yAxis: run.gain / 1e12, lineStyle: { color: M.css("--good"), type: "dashed", width: 1 },
+            label: { show: true, position: "insideStartTop", color: M.css("--ink-2"), fontSize: 11, formatter: "last bull run added " + M.num(run.gain / 1e12, 2) + " tn" } }] : []) };
+        }
+        return s;
+      });
+      chart.setOption(opt);
+    };
+    return card;
+  }
+
+  function ethCards(d) {
+    var S = d.series;
+    if (!S.eth_price || !M.points(S.dates, S.eth_price).length) { return []; }
+    var L = d.latest;
+    return [
+      compactAxis(M.timeChartCard({
+        title: "Ethereum and the 200-week average", sub: "USD, latest " + usd(L.eth_price), log: true, unit: "USD", dec: 0, tall: false,
+        series: [{ name: "ETH price", data: line(S, "eth_price"), color: M.css("--series-4") }, { name: "200-week average", data: line(S, "eth_ma_200w"), color: M.css("--series-2") }],
+        note: "Coinbase, daily UTC closes since 2016; weekly points."
+      })),
+      M.timeChartCard({
+        title: "ETH / BTC", sub: "latest " + M.num(L.eth_btc, 4), log: false, dec: 4, tall: false,
+        series: [{ name: "ETH / BTC", data: line(S, "eth_btc"), color: M.css("--series-4") }],
+        note: "What it tells us: whether Ethereum leads or lags Bitcoin. The ETH price in BTC rises when Ethereum does better."
+      })
+    ];
+  }
+
+  /* ---------- the cycle thesis (page_data.crypto.thesis, computed in crypto.py) ---------- */
+
+  function down(value, dec) { return value === null || value === undefined ? "–" : M.num(Math.abs(value) * 100, dec === undefined ? 0 : dec) + "%"; }
+  function money(value) { return value === null || value === undefined ? "–" : M.num(value, 0) + " USD"; }
+  function monthYear(iso) { return iso ? M.date(iso).replace(/^\d+ /, "") : "–"; }
+  var STATUS = {
+    waiting: { cls: "na", text: "not testable yet" },
+    open: { cls: "warn", text: "being tested now" },
+    reached: { cls: "pos", text: "in the zone" },
+    held: { cls: "pos", text: "passed" },
+    broken: { cls: "neg", text: "broken" }
+  };
+  var VERDICT = {
+    intact: { cls: "pos", text: "Thesis intact" },
+    confirmed: { cls: "pos", text: "Thesis confirmed for this cycle" },
+    broken: { cls: "neg", text: "Thesis broken" }
+  };
+  function badge(map, key) { var s = map[key] || { cls: "na", text: key }; return h("span", { class: "badge " + s.cls, text: s.text }); }
+
+  /* One sentence on where the cycle stands, by phase. */
+  function phaseSentence(T) {
+    var B = T.bottom, N = T.next_peak;
+    switch (T.phase) {
+      case "bear_early": return "Bitcoin is in month " + M.num(T.months_since_peak, 0) + " of its bear market. The thesis does not expect the bottom before " + M.date(B.window[0]) + ", " + B.days_to_window + " days from now.";
+      case "bottom_window": return "Bitcoin is in month " + M.num(T.months_since_peak, 0) + " of its bear market, inside the window in which the thesis expects the cycle bottom (" + monthYear(B.window[0]) + " to " + monthYear(B.window[1]) + ")." +
+        (T.set_on ? " This window was set on " + M.date(T.set_on) + ", after the bottom checklist's earlier time window had ended: it is a new thesis tested from that day on, not a confirmation of the earlier rule." : "");
+      case "recovery": return "The bottom window has closed with the thesis intact. The next step in the cycle is the halving, expected around " + monthYear(N.halving_estimate) + ".";
+      case "after_halving": return "The halving has passed. The thesis expects the next all-time high between " + monthYear(N.window[0]) + " and " + monthYear(N.window[1]) + ".";
+      case "peak_window": return "Bitcoin is inside the window in which the thesis expects the next all-time high (until " + M.date(N.window[1]) + ").";
+      case "broken": return "At least one condition that the thesis named in advance has failed, so the cycle can no longer be taken for granted.";
+      default: return "The windows the thesis named have passed.";
+    }
+  }
+
+  function bottomTimeText(T) {
+    var B = T.bottom;
+    if (B.time_status === "waiting") { return "The window opens on " + M.date(B.window[0]) + ", in " + B.days_to_window + " days."; }
+    if (B.time_status === "open") { return "The window is open: " + B.days_left + " days left, until " + M.date(B.window[1]) + ". The lowest close so far was " + money(T.low_so_far.price) + " on " + M.date(T.low_so_far.date) + "."; }
+    if (B.time_status === "held") { return "The lowest close after the peak (" + M.date(T.low_so_far.date) + ") fell inside the window."; }
+    return "The lowest close after the peak (" + M.date(T.low_so_far.date) + ") lies outside the window, or a new high came before it.";
+  }
+  function bottomDepthText(T) {
+    var B = T.bottom;
+    if (B.depth_status === "broken") { return "The fall went beyond " + down(B.fall[1]) + " (lowest close " + money(T.low_so_far.price) + "), or the band was never reached in time."; }
+    if (B.depth_status === "reached" || B.depth_status === "held") { return "The deepest fall so far, " + down(T.low_so_far.fall) + ", is inside the band."; }
+    return "Bitcoin is " + down(T.fall_now) + " below the peak today. To reach the band it has to fall another " + down(B.fall_needed) +
+      " (to " + money(B.zone[1]) + "); a fall of more than " + down(B.fall_to_break) + " (below " + money(B.zone[0]) + ") would break it.";
+  }
+  function nextPeakText(T) {
+    var N = T.next_peak;
+    if (N.status === "held") { return "A new high came on " + M.date(N.new_high_date) + ", inside the window."; }
+    if (N.status === "broken") { return N.new_high_date ? "A new high came on " + M.date(N.new_high_date) + ", outside the window." : "The window closed without a close above " + money(N.must_beat) + "."; }
+    return "Not testable until " + M.date(N.window[0]) + " (" + M.num(N.days_to_window, 0) + " days). From today's price Bitcoin would have to rise " +
+      down(N.rise_needed) + " to beat the old high. A new high before the window would also break the thesis, because the bear market would not have played out.";
+  }
+
+  /* Meter for the depth condition: 0% to 100% fall, the band shaded, the fall so far filled. */
+  function depthMeter(T) {
+    var B = T.bottom, now = Math.abs(T.fall_now) * 100, deepest = Math.abs(T.low_so_far.fall) * 100;
+    var lo = Math.abs(B.fall[0]) * 100, hi = Math.abs(B.fall[1]) * 100;
+    return h("div", { class: "meter", role: "img", "aria-label": "Fall from the peak: " + M.num(now, 0) + "% now, band " + M.num(lo, 0) + " to " + M.num(hi, 0) + "%" }, [
+      h("div", { class: "band", style: "left:" + lo + "%;width:" + (hi - lo) + "%" }),
+      h("div", { class: "fill", style: "width:" + now + "%" }),
+      h("span", { class: "tick", style: "left:" + now + "%;font-weight:600;color:var(--ink)", text: "now −" + M.num(now, 0) + "%" }),
+      deepest - now > 4 ? h("span", { class: "tick", style: "left:" + deepest + "%", text: "low −" + M.num(deepest, 0) + "%" }) : null,
+      h("span", { class: "tick", style: "left:" + ((lo + hi) / 2) + "%", text: "thesis band" }),
+      h("span", { class: "tick", style: "left:100%;transform:translateX(-100%)", text: "−100%" })
+    ]);
+  }
+
+  /* Cycle clock: from the last halving to the end of the next peak window. */
+  function timeline(T, halvings) {
+    var start = new Date(halvings[halvings.length - 1] || T.peak.date).getTime();
+    var end = new Date(T.next_peak.window[1]).getTime() + 1000 * 86400 * 60;
+    function x(iso) { return Math.max(0, Math.min(100, (new Date(iso).getTime() - start) / (end - start) * 100)); }
+    function span(cls, a, b) { return h("div", { class: "span " + cls, style: "left:" + x(a) + "%;width:" + (x(b) - x(a)) + "%" }); }
+    function mark(iso, cls) { return h("div", { class: "mark" + (cls ? " " + cls : ""), style: "left:" + x(iso) + "%" }); }
+    function lbl(iso, text, where, cls) {
+      var at = x(iso), shift = at < 10 ? "transform:none;text-align:left" : at > 90 ? "transform:translateX(-100%);text-align:right" : "";
+      return h("div", { class: "lbl " + where + (cls ? " " + cls : ""), style: "left:" + at + "%;" + shift }, text.split("\n").reduce(function (acc, line, i) { if (i) { acc.push(h("br")); } acc.push(line); return acc; }, [])); }
+    var B = T.bottom, N = T.next_peak, last = halvings[halvings.length - 1];
+    var midBottom = new Date((new Date(B.window[0]).getTime() + new Date(B.window[1]).getTime()) / 2).toISOString().slice(0, 10);
+    var midPeak = new Date((new Date(N.window[0]).getTime() + new Date(N.window[1]).getTime()) / 2).toISOString().slice(0, 10);
+    return h("div", { class: "timeline", role: "img", "aria-label": "Cycle timeline: halving, peak, bottom window, today, next halving, next peak window" }, [
+      h("div", { class: "axis" }),
+      span("bottom", B.window[0], B.window[1]), span("peak", N.window[0], N.window[1]),
+      last ? mark(last) : null, mark(T.peak.date), mark(N.halving_estimate), mark(T.as_of, "today"),
+      last ? lbl(last, "halving\n" + monthYear(last), "up") : null,
+      lbl(T.peak.date, "peak\n" + monthYear(T.peak.date), "down"),
+      lbl(midBottom, "bottom window" + (T.set_on ? " (set " + monthYear(T.set_on) + ")" : "") + "\n" + monthYear(B.window[0]) + " – " + monthYear(B.window[1]), "up"),
+      lbl(T.as_of, "today", "down", "today"),
+      lbl(N.halving_estimate, "next halving\n~" + monthYear(N.halving_estimate), "down"),
+      lbl(midPeak, "next peak window\n" + monthYear(N.window[0]) + " – " + monthYear(N.window[1]), "up")
+    ]);
+  }
+
+  function caveats(T, d) {
+    var H = T.history.filter(function (c) { return c.complete; });
+    var falls = H.map(function (c) { return down(c.fall); });
+    var deeper = H.filter(function (c) { return c.fall_inside === false && Math.abs(c.fall) > Math.abs(T.bottom.fall[1]); }).length;
+    var offTime = H.filter(function (c) { return c.low_timing.inside === false; });
+    var P = d.projection, items = [];
+    items.push("Small sample: the thesis rests on " + H.length + " completed halving cycles (" + (H.length + 1) + " counting the one before 2012). That is a pattern, not a law; a pattern this short can end without warning.");
+    if (P) {
+      items.push("Shrinking returns: each rise from a bottom to the next high was smaller than the one before (" +
+        P.cycles.map(function (c) { return "×" + M.num(c.rise_to_next, 0); }).join(", ") + ")." +
+        (T.next_peak.projection_below_peak ? " Extended one more step, the shrinking rises put the next high at " + M.num(P.next_high_band[0], 0) + " to " + money(P.next_high_band[1]) +
+          ", below the old high, if each rise shrinks by about the same step. If that is right, condition (b) fails even if the timing holds." : "") +
+        (P.next_peak && P.next_peak.by_decay.fixed_share ? " If each rise shrinks by about the same share instead, the next high lands at " + M.num(P.next_peak.by_decay.fixed_share[0], 0) + " to " +
+          money(P.next_peak.by_decay.fixed_share[1]) + "; the next-high chart below shows both." : ""));
+    }
+    if (falls.length) {
+      items.push("The depth band is a forecast, not the historical range: past bear markets fell " + falls.join(", ") + (deeper ? "; " + deeper + " of " + H.length + " went deeper than " + down(T.bottom.fall[1]) : "") +
+        ". The band assumes the falls keep shrinking.");
+    }
+    offTime.forEach(function (c) {
+      items.push("Timing is tight: the " + c.label + " cycle's bottom came " + Math.abs(c.low_timing.days_off) + " day" + (Math.abs(c.low_timing.days_off) === 1 ? "" : "s") + (c.low_timing.days_off < 0 ? " before" : " after") + " a window drawn the same way.");
+    });
+    items.push("A changed market: since January 2024 US spot ETFs hold Bitcoin for funds and pensions. Steadier institutional demand could stretch or flatten the cycle; nobody knows yet.");
+    return h("div", { class: "caveats" }, [h("h3", { text: "Why the thesis could still fail" }), h("ul", {}, items.map(function (t) { return h("li", { text: t }); }))]);
+  }
+
+  function thesisCard(d) {
+    var T = d.thesis;
+    if (!T) { return null; }
+    var B = T.bottom, N = T.next_peak;
+    function cond(title, status, rule, now, extra) {
+      return h("div", { class: "cond" }, [
+        h("div", { class: "cond-head" }, [h("b", { text: title }), badge(STATUS, status)]),
+        h("p", { text: rule }), h("p", { class: "now", text: now }), extra || null
+      ]);
+    }
+    return h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h1", { text: "Bitcoin's four-year cycle: where we are" }), h("span", { class: "sub", text: "As of " + M.date(T.as_of) })]),
+      h("p", { class: "statement", text: "Working thesis of this page: Bitcoin moves in cycles of about four years, set by the halving (the cut in new supply every 210,000 blocks). " +
+        "Every cycle so far has followed the same path: a peak 12 to 18 months after the halving, a deep bear market, a bottom about a year later, then a new high after the next halving. " +
+        "We follow the cycle until the data breaks it, and we say in advance what would count as a break." }),
+      h("div", { class: "verdict" }, [badge(VERDICT, T.verdict), h("span", { class: "verdict-text", text: phaseSentence(T) })]),
+      timeline(T, d.halvings),
+      h("h2", { text: "What would break the thesis" }),
+      h("div", { class: "conds" }, [
+        cond("(a) The bottom comes on time", B.time_status,
+          "Broken if the lowest close after the " + M.date(T.peak.date) + " peak (" + money(T.peak.price) + ") falls outside " + B.months[0] + " to " + B.months[1] + " months after it: " + M.date(B.window[0]) + " to " + M.date(B.window[1]) + ".",
+          bottomTimeText(T)),
+        cond("(a) The bottom is as deep as expected", B.depth_status,
+          "Broken if that low is not " + down(B.fall[0]) + " to " + down(B.fall[1]) + " below the peak, that is " + money(B.zone[0]) + " to " + money(B.zone[1]) + ".",
+          bottomDepthText(T), depthMeter(T)),
+        cond("(b) A new all-time high comes on time", N.status,
+          "Broken if Bitcoin does not close above " + money(N.must_beat) + " between " + N.months[0] + " and " + N.months[1] + " months after the next halving (expected around " + monthYear(N.halving_estimate) + "): " +
+          M.date(N.window[0]) + " to " + M.date(N.window[1]) + ".",
+          nextPeakText(T))
+      ]),
+      h("p", { class: "note", text: "In any other case the thesis stands. The windows and the band are the page author's working assumptions (written down on 7 Dec 2026), read off past cycles; daily closes, so intraday highs and lows differ by a few percent. " +
+        "The halving date is an estimate until it happens. Description, not a signal: nothing here feeds the system's regime, ranking or setups." }),
+      caveats(T, d)
+    ]);
+  }
+
+  function historyCard(d) {
+    var T = d.thesis;
+    if (!T) { return null; }
+    function mark(check) { return check === null || check === undefined ? null : { text: check ? "✓ yes" : "✕ no", cls: check ? "yes" : "no" }; }
+    function timing(c) {
+      if (c.low_timing.inside === null) { return null; }
+      return c.low_timing.inside ? { text: "✓ yes", cls: "yes" } : { text: "✕ " + Math.abs(c.low_timing.days_off) + " d " + (c.low_timing.days_off < 0 ? "early" : "late"), cls: "no" };
+    }
+    var rows = T.history.map(function (c) {
+      return [c.label + (c.complete ? "" : " (running)"), M.num(c.months_halving_to_high, 1) + " mo", mark(c.high_timing.inside),
+        c.months_high_to_low === null ? "not yet" : M.num(c.months_high_to_low, 1) + " mo", timing(c),
+        c.fall === null ? "−" + M.num(Math.abs(T.low_so_far.fall) * 100, 0) + "% so far" : down(c.fall), mark(c.fall_inside)];
+    });
+    var H = T.history.filter(function (c) { return c.complete; });
+    var peaksOk = T.history.filter(function (c) { return c.high_timing.inside; }).length;
+    var lowsOk = H.filter(function (c) { return c.low_timing.inside; }).length;
+    var fallsOk = H.filter(function (c) { return c.fall_inside; }).length;
+    var title = "Past cycles: the timing repeated, the depth did not";
+    if (fallsOk === H.length && lowsOk === H.length) { title = "Past cycles: timing and depth both repeated"; }
+    else if (lowsOk < H.length && fallsOk < H.length) { title = "Past cycles: the peaks were on time, the bottoms only roughly"; }
+    return h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: title }), h("span", { class: "sub", text: "each halving cycle checked against this page's windows, with hindsight" })]),
+      M.dataTable([{ label: "Cycle", left: true }, { label: "Halving → peak" }, { label: "In 12–18 mo?", left: true }, { label: "Peak → bottom" },
+        { label: "In window?", left: true }, { label: "Fall" }, { label: "In " + down(T.bottom.fall[0]) + "–" + down(T.bottom.fall[1]) + "?", left: true }], rows),
+      h("p", { class: "note", text: "What it tells us: " + peaksOk + " of " + T.history.length + " cycle peaks came 12 to 18 months after their halving, this one included (" +
+        M.num(T.history[T.history.length - 1].months_halving_to_high, 1) + " months), and " + lowsOk + " of " + H.length + " bottoms came 12 to 18 months after the peak. " +
+        "Only " + fallsOk + " of " + H.length + " bottoms fell inside today's depth band: earlier ones were deeper, which is why the band leans on the trend of shrinking falls. " +
+        "Highs and lows are found after the fact and were not known at the time." })
+    ]);
+  }
+
+  /* The current bear market laid over the last three, aligned on each cycle's peak. */
+  function pathsCard(d) {
+    var T = d.thesis;
+    if (!T || !T.paths || !T.paths.length) { return null; }
+    var lines = T.paths, B = T.bottom;
+    var lo = B.months[0] * 30.4375, hi = B.months[1] * 30.4375;
+    var same = T.same_age || [];
+    var deeper = same.filter(function (s) { return s.fall < T.fall_now; }).length;
+    var title = same.length && deeper === same.length ? "This bear market is shallower than the last " + same.length + " at the same age"
+      : same.length && deeper === 0 ? "This bear market is deeper than the last " + same.length + " at the same age"
+      : "This bear market next to the earlier ones";
+    var node = h("div", { class: "chart tall", role: "img", "aria-label": "Fall from each cycle peak, by days after the peak" });
+    var legend = h("div", { class: "legend" });
+    var card = h("section", { class: "card" }, [
+      h("div", { class: "card-head" }, [h("h2", { text: title }), h("span", { class: "sub", text: "fall from each cycle's peak, by days after the peak; green box: where the thesis expects the bottom" })]),
+      legend, node,
+      h("p", { class: "note", text: "What it tells us: on day " + T.days_since_peak + " after its peak Bitcoin is " + down(T.fall_now) + " down" +
+        (same.length ? "; the earlier cycles were " + same.map(function (s) { return down(s.fall) + " (" + s.label + ")"; }).join(", ") + " down at the same age" : "") +
+        ". The box spans " + B.months[0] + " to " + B.months[1] + " months and " + down(B.fall[0]) + " to " + down(B.fall[1]) + ". " +
+        "For the thesis to hold, the line for this cycle has to enter the box before it ends and must not drop below it. Peaks are found after the fact." })
+    ]);
+    card.afterMount = function () {
+      var colors = lines.map(function (c) { return cycleColor(c.label); });
+      function name(c) {
+        if (c.label === "now") { return "this cycle (peak " + M.date(c.peak_date) + ")"; }
+        var pts = c.points.filter(function (p) { return p[1] !== null; });
+        var low = pts.reduce(function (m, p) { return p[1] < m[1] ? p : m; }, pts[0]);
+        return c.label + " cycle: low " + M.num(low[1] * 100, 0).replace("-", "−") + "% after " + M.num(low[0] / 30.4375, 0) + " mo";
+      }
+      var keys = lines.map(function (c, i) { return h("span", {}, [h("i", { class: "key-line", style: "background:" + colors[i] }), name(c)]); });
+      keys.push(h("span", {}, [h("i", { class: "key-box", style: "background:" + M.css("--good") }), "thesis bottom zone"]));
+      legend.replaceChildren.apply(legend, keys);
+      var chart = M.makeChart(node);
+      var opt = M.chartBase();
+      opt.grid = { left: 56, right: 30, top: 18, bottom: 50 };
+      opt.xAxis = M.valueAxis({ scale: false, min: 0, max: d.thesis.paths.reduce(function (m, c) { return Math.max(m, c.points[c.points.length - 1][0]); }, 0),
+        interval: 6 * 30.4375, splitLine: { show: false }, axisLine: { lineStyle: { color: M.css("--axis") } },
+        axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: function (v) { return M.num(v / 30.4375, 0) + " mo"; } } });
+      opt.yAxis = M.valueAxis({ scale: false, min: -100, max: 0, axisLabel: { color: M.css("--muted"), fontSize: 11, formatter: function (v) { return v + "%"; } } });
+      opt.dataZoom = M.zoom([0], true);
+      opt.tooltip.formatter = function (params) {
+        return M.tooltipRows("day " + params[0].value[0] + " after the peak (" + M.num(params[0].value[0] / 30.4375, 1) + " months)", params.map(function (p) {
+          return { name: p.seriesName, color: p.color, value: M.num(p.value[1], 0) + "%" };
+        }));
+      };
+      opt.series = lines.map(function (c, i) {
+        var now = c.label === "now";
+        var one = { name: name(c), type: "line", showSymbol: false, data: c.points.map(function (p) { return [p[0], p[1] === null ? null : p[1] * 100]; }),
+          lineStyle: { width: now ? 3 : 1.5, color: colors[i], opacity: now ? 1 : 0.75 }, itemStyle: { color: colors[i] }, z: now ? 5 : 2 };
+        if (now) {
+          var last = c.points[c.points.length - 1];
+          one.markPoint = { symbol: "circle", symbolSize: 9, itemStyle: { color: colors[i], borderColor: M.css("--surface"), borderWidth: 2 },
+            label: { show: true, position: "right", distance: 8, color: "#ffffff", backgroundColor: colors[i], padding: [4, 7], borderRadius: 2,
+              fontSize: 12, fontWeight: 600, formatter: "Today" + (node.clientWidth < 640 ? " " : ": ") + M.num(last[1] * 100, 0).replace("-", "−") + "%" + (node.clientWidth < 640 ? "" : " after " + M.num(last[0] / 30.4375, 0) + " months") },
+            data: [{ coord: [last[0], last[1] * 100] }] };
+          one.markLine = { silent: true, symbol: "none", lineStyle: { color: M.css("--ink-2"), type: "dashed", width: 1 },
+            label: { show: true, position: "end", formatter: "same age", color: M.css("--ink-2"), fontSize: 11 },
+            data: [{ xAxis: last[0] }] };
+          one.markArea = { silent: true, itemStyle: { color: M.alpha(M.css("--good"), 0.18), borderColor: M.css("--good"), borderWidth: 1 },
+            label: { show: true, position: "insideTop", color: M.css("--good-ink"), fontSize: 11, formatter: "thesis bottom zone" },
+            data: [[{ xAxis: lo, yAxis: B.fall[1] * 100 }, { xAxis: hi, yAxis: B.fall[0] * 100 }]] };
+        } else {
+          var pts = c.points.filter(function (p) { return p[1] !== null; });
+          var low = pts.reduce(function (m, p) { return p[1] < m[1] ? p : m; }, pts[0]);
+          one.markPoint = { symbol: "circle", symbolSize: 6, itemStyle: { color: colors[i] },
+            label: { show: false },
+            data: [{ coord: [low[0], low[1] * 100] }] };
+        }
+        return one;
+      });
+      chart.setOption(opt);
+    };
+    return card;
+  }
+
+  /* Does the cycle calendar add anything to a plain 200-day trend rule? (PROJECT_PLAN.md 7r) */
+  var RULE = { buy_hold: "Hold Bitcoin throughout", cycle: "Cycle rule (calendar of the thesis)", trend_200d: "Trend rule (200-day average)" };
+  function ruleTestCard(d) {
+    var R = d.rule_test;
+    if (!R || !R.periods || !R.periods.full) { return null; }
+    var F = R.periods.full.rules, c = F.cycle, t = F.trend_200d;
+    var title = R.cycle_adds ? "The cycle calendar beat a plain trend rule on past cycles"
+      : "The cycle calendar did not beat a plain 200-day trend rule";
+    function chance(x) { return x === null || x === undefined ? "–" : M.num(x * 100, 0) + "%"; }
+    function table(period) {
+      return M.dataTable([{ label: "Rule", left: true }, { label: "Yearly growth" }, { label: "Deepest fall" }, { label: "Swings (volatility)" },
+        { label: "Time in Bitcoin" }, { label: "Trades" }, { label: "1 USD became" }].concat(period === R.periods.full ? [{ label: "Edge is real, after trials" }] : []),
+        ["buy_hold", "cycle", "trend_200d"].map(function (k) {
+          var r = period.rules[k];
+          var row = [RULE[k], { text: M.pct(r.cagr), cls: M.tone(r.cagr) }, M.pct(r.max_drawdown), M.pct(r.volatility, 0).replace("+", ""),
+            M.pct(r.invested, 0).replace("+", ""), String(r.fills), M.num(r.multiple, r.multiple < 10 ? 2 : 0)];
+          if (period === R.periods.full) { row.push(k === "buy_hold" ? "–" : chance(r.deflated_sharpe)); }
+          return row;
+        }));
+    }
+    var body = [
+      h("div", { class: "card-head" }, [h("h2", { text: title }), h("span", { class: "sub", text: M.date(R.periods.full.from) + " to " + M.date(R.to) + ", after costs and the 19% tax, in USD" })]),
+      h("p", { text: "The cycle rule stays out of Bitcoin from 15 to 30 months after each halving: the middles of the peak and bottom windows the thesis states. " +
+        "The trend rule holds Bitcoin while the daily close is above its " + R.trend_days + "-day average. Over the full history the cycle rule grew " + M.pct(c.cagr) +
+        " a year with a deepest fall of " + M.pct(c.max_drawdown) + "; the trend rule " + M.pct(t.cagr) + " with " + M.pct(t.max_drawdown) + "." +
+        " Today the cycle rule is " + (R.position_now.cycle ? "in" : "out") + " and the trend rule is " + (R.position_now.trend_200d ? "in" : "out") + "." }),
+      table(R.periods.full)
+    ];
+    if (R.periods.since_last_halving) {
+      body.push(h("h3", { text: "Since the last halving (" + M.date(R.periods.since_last_halving.from) + ")" }));
+      body.push(table(R.periods.since_last_halving));
+    }
+    body.push(h("p", { class: "note", text: "What it tells us: whether the halving calendar knows something a plain trend rule does not. " +
+      "The cycle windows were read from these same cycles, so the cycle rule is fitted to the past by construction and its result flatters it; the 200 days were not chosen on this data. " +
+      "If the cycle rule cannot clearly beat the trend rule even with that head start, the calendar adds nothing that momentum does not already capture. " +
+      "Each switch pays " + M.pct(R.fee_per_fill, 1).replace("+", "") + " (exchange fee, half the spread, currency conversion); idle money earns nothing; a rule decides at a close and trades at the next. " +
+      "The last column is the chance that the rule's Sharpe ratio is above zero after accounting for the " + (R.trials || "–") + " timing rules tried on this history (deflated Sharpe ratio). " +
+      "A description of the past, not a signal: neither rule is part of the system." }));
+    return h("section", { class: "card" }, body);
+  }
+
+  /* The story first: where the cycle stands against the thesis, in plain words; then the evidence. */
+  function takeaway(d) {
+    var l = d.latest || {}, T = d.thesis, parts = [];
+    if (T) {
+      var B = T.bottom, same = T.same_age || [];
+      parts.push(phaseSentence(T));
+      parts.push("At " + money(T.price) + (T.price_week_ago ? " (" + M.pct(T.price / T.price_week_ago - 1, 0) + " in a week)" : "") + " it is " + down(T.fall_now) + " below the peak of " + M.date(T.peak.date) + ".");
+      if (B.depth_status === "open") {
+        parts.push("The thesis expects the low " + down(B.fall[0]) + " to " + down(B.fall[1]) + " down, at " + money(B.zone[0]) + " to " + money(B.zone[1]) +
+          ", so it still needs a further fall of " + down(B.fall_needed) + (B.time_status === "open" ? " within " + B.days_left + " days (by " + M.date(B.window[1]) + ")" : "") + ".");
+      } else if (B.depth_status === "reached") {
+        parts.push("The fall has reached the band the thesis expects (" + down(B.fall[0]) + " to " + down(B.fall[1]) + ").");
+      }
+      if (same.length) {
+        var deeper = same.filter(function (s) { return s.fall < T.fall_now; }).length;
+        if (deeper === same.length) { parts.push("At the same age the last " + same.length + " bear markets were " + down(Math.max.apply(null, same.map(function (s) { return s.fall; }))) + " to " + down(Math.min.apply(null, same.map(function (s) { return s.fall; }))) + " down, so this one is running shallower."); }
+        else if (deeper === 0) { parts.push("This bear market is already deeper than the last " + same.length + " were at the same age."); }
+      }
+      parts.push(T.verdict === "broken" ? "One of the conditions the thesis named in advance has failed; see below which one."
+        : "None of the three conditions that would break the thesis has failed so far.");
+    } else if (l.price) {
+      parts.push("Bitcoin trades at " + money(l.price) + ", " + down(l.drawdown) + " below its all-time high of " + M.date(l.ath_date) + ".");
+    }
+    if (l.ratio_200w && l.mvrv_z && l.mvrv_z.value !== null) {
+      parts.push(l.ratio_200w < 1 && l.mvrv_z.value < 0.5 ? "Valuation gauges agree that Bitcoin is cheap by its own history: the price is below its 200-week average and close to what the average holder paid."
+        : l.ratio_200w < 1 ? "The price is below its 200-week average, which in past cycles has been the cheap zone." : "");
+    }
+    return M.takeaway(parts, l.date);
+  }
+
+  M.registerPage("crypto", "Crypto", 60, function () {
+    var d = M.data.page_data && M.data.page_data.crypto;
+    if (!d || !d.available) {
+      return [M.soonCard("Crypto", "No Bitcoin prices in this data build.")];
+    }
+    var fearInPrice = d.fear_greed.available && line(d.series, "fear_greed").length;
+    var evidence = h("h2", { class: "section-title", text: "The evidence: is Bitcoin cheap or expensive?" });
+    return [takeaway(d), thesisCard(d), pathsCard(d), nextPeakCard(d), capitalCard(d), historyCard(d), ruleTestCard(d), evidence, headCard(d), priceFearCard(d), projectionCard(d), cycleCompareCard(d), drawdownCard(d), cycleTableCard(d), piCard(d), mayerCard(d)]
+      .concat(onchainCards(d), [fearInPrice ? null : fearGreedCard(d), checklistCard(d)], riskOffCard(d) || [], ethCards(d))
+      .filter(Boolean);
+  });
+})();
